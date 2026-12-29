@@ -224,6 +224,19 @@ class ADS122C04:
         self._pending_samples = []
         self.last_temperature = None
         self.temperature_error_count = 0
+        # Register the manual ERROR_RESET G-code command
+        self._register_error_reset_command(config)
+
+    def _register_error_reset_command(self, config):
+        gcode = self.printer.lookup_object('gcode')
+        name_parts = config.get_name().split()
+        gcode.register_mux_command("ERROR_RESET", "LOAD_CELL",
+                                   name_parts[-1], self.error_reset_cmd,
+                                   desc=self.error_reset_cmd_help)
+        if len(name_parts) == 1:
+            gcode.register_mux_command("ERROR_RESET", "LOAD_CELL", None,
+                                       self.error_reset_cmd,
+                                       desc=self.error_reset_cmd_help)
 
     def setup_trigger_analog(self, trigger_analog_oid):
         self.mcu.add_config_cmd(
@@ -253,6 +266,31 @@ class ADS122C04:
             'temperature': self.last_temperature,
             'temperature_errors': self.temperature_error_count,
         }
+
+    # ------------------------------------------------------------------------
+    # The 'errors' and 'temperature_errors' status fields are cumulative I2C
+    # read-failure counters: they accumulate over the lifetime of a measurement
+    # session (not per sample) and are zeroed only when measurements start.
+    # Clients such as probe_pressure gate on errors == 0, so a single transient
+    # I2C glitch would otherwise block probing until the next session.  Two
+    # reset paths are provided:
+    #   1. Automatic: after a successful [load_cell] ACCEPT
+    #      (LoadCellGuidedCalibrationHelper.finalize()).
+    #   2. Manual: the ERROR_RESET G-code command registered below.
+    # ------------------------------------------------------------------------
+    def error_reset(self):
+        """Reset cumulative I2C read-error counters."""
+        self.last_error_count = 0
+        self.temperature_error_count = 0
+
+    # Private alias kept for callers that predate the public method name.
+    def _error_reset(self):
+        self.error_reset()
+
+    error_reset_cmd_help = "Reset cumulative I2C error counts"
+    def error_reset_cmd(self, gcmd):
+        self.error_reset()
+        gcmd.respond_info("ADS122C04 '%s' error counts reset" % (self.name,))
 
     def lookup_sensor_error(self, error_code):
         return self._sensor_errors.get(

@@ -207,6 +207,15 @@ class LoadCellGuidedCalibrationHelper:
             "The SAVE_CONFIG command will update the printer config file"
             " with the above and restart the printer."
             % (self._counts_per_gram, self._tare_counts))
+        # Reset cumulative I2C error counters after a successful ACCEPT.
+        # This keeps a transient glitch from permanently blocking probing.
+        try:
+            sensor = self.load_cell.get_sensor()
+            reset = getattr(sensor, 'error_reset', None)
+            if reset is not None:
+                reset()
+        except Exception:
+            pass  # Sensor type doesn't support error_reset; skip silently
         self.load_cell.tare(self._tare_counts)
 
     cmd_ABORT_help = "Abort load cell calibration tool"

@@ -5515,6 +5515,14 @@ temperature_sensor:
 #   degrees Celsius (raw * 0.03125°C, handling sign via two's complement).
 
 ```
+The ADS122C04 driver counts I2C read failures and exposes them through the
+load cell status as `errors` and `temperature_errors`. These are cumulative
+counters for the current measurement session (not per-sample counts); they
+start at zero when measurements begin and otherwise keep accumulating. They
+are cleared automatically after a successful `ACCEPT` during
+`LOAD_CELL_CALIBRATE` calibration, and can be cleared manually with the
+`ERROR_RESET [LOAD_CELL=<name>]` G-code command after a transient I2C error
+(for example when a probe procedure requires `errors` to be zero).
 
 #### ADS131M0x
 The ADS131M0x is a family of fast, 24-bit, delta-sigma ADCs. Two sensors
