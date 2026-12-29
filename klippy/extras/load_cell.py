@@ -10,7 +10,8 @@ from . import cs1237
 from . import ads131m0x
 from . import ads122c04
 from .bulk_sensor import BatchWebhooksClient
-import collections, itertools
+import collections, itertools, logging
+logger = logging.getLogger("load_cell")
 # We want either Python 3's zip() or Python 2's izip() but NOT 2's zip():
 zip_impl = zip
 try:
@@ -153,7 +154,8 @@ class LoadCellGuidedCalibrationHelper:
         self.printer = printer
         self.gcode = printer.lookup_object('gcode')
         self.load_cell = load_cell
-        self._tare_counts = self._counts_per_gram = None
+        self._tare_counts = self._counts_per_gram = self._cal_counts = None
+        self._calibrating = False
         self.tare_percent = 0.
         self.register_commands()
         self.gcode.respond_info(
@@ -191,6 +193,14 @@ class LoadCellGuidedCalibrationHelper:
         return (int((range_max - abs(self._tare_counts)) / counts_per_gram)
                 / 1000.)
 
+    def start_calibration(self):
+        """Signal that a guided calibration session has started."""
+        self._calibrating = True
+
+    def get_status(self, eventtime):
+        """Expose calibration state for monitoring UIs / scripts."""
+        return {"calibrating": self._calibrating}
+
     def finalize(self, save_results=False):
         for name in ['ABORT', 'ACCEPT', 'TARE', 'CALIBRATE']:
             self.gcode.register_command(name, None)
@@ -207,6 +217,30 @@ class LoadCellGuidedCalibrationHelper:
             "The SAVE_CONFIG command will update the printer config file"
             " with the above and restart the printer."
             % (self._counts_per_gram, self._tare_counts))
+        # Burnout current source status (if sensor supports it).
+        try:
+            sensor = self.load_cell.get_sensor()
+            burnout = getattr(sensor, 'get_burnout_state', None)
+            if burnout is not None:
+                left_ok, right_ok = burnout()
+                self.gcode.respond_info(
+                    "Burnout current sources: LEFT=%s, RIGHT=%s"
+                    % (("OK" if left_ok else "OPEN",
+                        "OK" if right_ok else "OPEN")))
+        except Exception:
+            pass  # Sensor doesn't support burnout detection; skip silently
+        # Post-ACCEPT slope sign sanity check.
+        try:
+            cal_delta = self.reference_tare_counts - self._cal_counts
+            orientation = self.load_cell.invert  # +1 = normal/up, -1 = inverted
+            if (cal_delta > 0 and orientation < 0) \
+               or (cal_delta < 0 and orientation > 0):
+                logger.warning(
+                    "Calibration slope conflicts with sensor_orientation "
+                    "(%+.0f counts delta — expected same-sign force direction)",
+                    cal_delta)
+        except Exception:
+            pass  # Not all sensors expose reference_tare_counts/cal_counts; skip
         # Reset cumulative I2C error counters after a successful ACCEPT.
         # This keeps a transient glitch from permanently blocking probing.
         try:
@@ -220,15 +254,25 @@ class LoadCellGuidedCalibrationHelper:
 
     cmd_ABORT_help = "Abort load cell calibration tool"
     def cmd_ABORT(self, gcmd):
+        self._calibrating = False
         self.finalize(False)
 
     cmd_ACCEPT_help = "Accept calibration results and apply to load cell"
     def cmd_ACCEPT(self, gcmd):
+        self.reference_tare_counts = self._tare_counts
+        self._counts_per_gram = gcmd.get_float("COUNTS_PER_GRAM", None)
+        if self._counts_per_gram is not None:
+            self.load_cell.set_calibration(self._counts_per_gram,
+                                           self.reference_tare_counts)
         self.finalize(True)
+        self._calibrating = False
 
     cmd_TARE_help = "Tare the load cell"
     def cmd_TARE(self, gcmd):
         self._tare_counts = self.load_cell.avg_counts()
+        # Immediately expose new tare so get_status() / monitoring UIs see it.
+        self.load_cell.tare_counts = self._tare_counts
+        self._calibrating = True  # session starts with TARE
         self._counts_per_gram = None  # require re-calibration on tare
         self.tare_percent = self.load_cell.counts_to_percent(self._tare_counts)
         gcmd.respond_info("Load cell tare value: %.2f%% (%i)"
@@ -259,15 +303,19 @@ class LoadCellGuidedCalibrationHelper:
             raise self.printer.command_error(
                 "ERROR: Sensor is saturated with too much load!\n"
                 "Use less force to calibrate the load cell.")
+        cal_diff = abs(cal_counts - self._tare_counts)
+        min_grams = cap_kg * 1000. / 100. if cap_kg else 100.
         if cal_counts == self._tare_counts:
             raise self.printer.command_error(
                 "ERROR: Tare and Calibration readings are the same!\n"
                 "Check wiring and validate sensor with READ_LOAD_CELL command.")
-        if (abs(cal_percent - self.tare_percent)) < 1.:
+        if cal_diff <= 50:
             raise self.printer.command_error(
-                "ERROR: Tare and Calibration readings are less than 1% "
-                "different!\n"
-                "Use more force when calibrating or a higher sensor gain.")
+                "Reading difference too small (%d counts, %.0f g).\n"
+                "Minimum recommended difference: ~50 counts (~%.0f g).\n"
+                "Use more force when calibrating or a higher sensor gain."
+                % (cal_diff, cal_diff / c_per_g if c_per_g > 0 else 0.,
+                   min_grams))
         # only set _counts_per_gram after all errors are raised
         self._counts_per_gram = c_per_g
         if cap_kg < 1.:
