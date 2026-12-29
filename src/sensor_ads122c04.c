@@ -144,6 +144,11 @@ ads122c04_read_adc(struct ads122c04_adc *ads122c04, uint8_t oid)
 
     uint32_t counts;
     if (ret != I2C_BUS_SUCCESS) {
+        // Retry once on transient failure (bit-banged SW I2C at 100kHz).
+        ret = i2c_dev_read(ads122c04->i2c, sizeof(RDATA_CMD),
+                           (uint8_t *)&RDATA_CMD, sizeof(msg), msg);
+    }
+    if (ret != I2C_BUS_SUCCESS) {
         // I2C transfer failed; report an error status instead of using
         // possibly-invalid sample data
         trigger_analog_note_error(ads122c04->ta, SE_READ_FAILED);
@@ -172,6 +177,11 @@ ads122c04_read_adc(struct ads122c04_adc *ads122c04, uint8_t oid)
         static const uint8_t START_SYNC_CMD = 0x08;
         int wret = i2c_dev_write(ads122c04->i2c, sizeof(START_SYNC_CMD),
                                  (uint8_t *)&START_SYNC_CMD);
+        if (wret != I2C_BUS_SUCCESS) {
+            // Retry once on transient failure.
+            wret = i2c_dev_write(ads122c04->i2c, sizeof(START_SYNC_CMD),
+                                 (uint8_t *)&START_SYNC_CMD);
+        }
         if (wret != I2C_BUS_SUCCESS)
             trigger_analog_note_error(ads122c04->ta, SE_READ_FAILED);
     }
